@@ -25,12 +25,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #include "params.h"
 #include "slps.h"
 #include "slps_packing.h"
 #include "fips202.h"
+
+/* Explicit delegation warrant used by the examples and benchmark inputs. */
+static const uint8_t g_warrant[] = "SLPS warrant: delegate signing";
 
 /* 由 slps.c 导出的拒绝采样计数器 */
 extern unsigned long long slps_rej_user_sign;
@@ -42,10 +49,16 @@ extern unsigned long long slps_rej_agent_sign;
  *---------------------------------------------------------------*/
 static int64_t now_us(void)
 {
+#ifdef _WIN32
     LARGE_INTEGER freq, counter;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
     return (int64_t)(counter.QuadPart * 1000000 / freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+#endif
 }
 
 /*---------------------------------------------------------------
@@ -97,7 +110,8 @@ static void run_once(const uint8_t master[SEEDBYTES], stat_t *st)
     uint8_t pka[SLPS_PKIDBYTES], ska[SLPS_SKIDBYTES];
     uint8_t seed_p[SEEDBYTES], seed_a[SEEDBYTES];
     uint8_t rnd[SEEDBYTES], rnd_p[SEEDBYTES], rnd_a[SEEDBYTES];
-    uint8_t t_idp[SLPS_TIDPBYTES];
+    uint8_t t_idp[SLPS_TIDPBYTES + sizeof(g_warrant) - 1];
+    size_t t_idp_len = 0;
     uint8_t user_sig[SLPS_USERSIGBYTES];
     uint8_t agent_sig[SLPS_SIGBYTES];
     uint8_t idp[SEEDBYTES], ida[SEEDBYTES];
@@ -136,16 +150,17 @@ static void run_once(const uint8_t master[SEEDBYTES], stat_t *st)
 
     /* Principal-Authorize-Agent / Credential-Verify */
     t1 = now_us();
-    slps_principal_authorize_agent(t_idp, params, skp, idp, ida, pka, rnd_p);
+    slps_principal_authorize_agent(t_idp, sizeof(t_idp), &t_idp_len, params, skp, idp, ida, pka,
+                                     g_warrant, sizeof(g_warrant) - 1, rnd_p);
     t2 = now_us();
     st->us[1] = t2 - t1;
-    r = slps_credential_verify(t_idp, params, pkp, pka, idp, ida);
+    r = slps_credential_verify(t_idp, t_idp_len, params, pkp, pka, idp, ida);
     if (r != 0)
         st->fail |= 0x02;
 
     /* Agent-Sign / Agent-Verify */
     t1 = now_us();
-    slps_agent_sign(agent_sig, g_msg, SEEDBYTES, params, t_idp, pkp, ska, rnd_a);
+    slps_agent_sign(agent_sig, g_msg, SEEDBYTES, params, t_idp, t_idp_len, pkp, ska, rnd_a);
     t2 = now_us();
     st->us[2] = t2 - t1;
     r = slps_agent_verify(g_msg, SEEDBYTES, agent_sig, params, pkp, pka, ida, idp);

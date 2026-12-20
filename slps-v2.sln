@@ -1,0 +1,46 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "slps-core", "slps-core.vcxproj", "{3F2A9C41-8D67-4B12-9E33-5C1D0A7B2E11}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "slps-demo", "slps-demo.vcxproj", "{7B5E1D92-4C38-46A7-B0F5-2D9E8A3C6142}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "slps-bench", "slps-bench.vcxproj", "{9C4D2E63-1A85-4F70-8B26-7E3F5D9A0C33}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "slps-bench-hex", "slps-bench-hex.vcxproj", "{D1A7F305-6B29-4E8C-A471-3C9B0E5D8F44}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "slps-tests", "slps-tests.vcxproj", "{2E8B6C57-9F41-4D3A-8C62-1B7E4A0D9F55}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3F2A9C41-8D67-4B12-9E33-5C1D0A7B2E11}.Debug|x64.ActiveCfg = Debug|x64
+		{3F2A9C41-8D67-4B12-9E33-5C1D0A7B2E11}.Debug|x64.Build.0 = Debug|x64
+		{3F2A9C41-8D67-4B12-9E33-5C1D0A7B2E11}.Release|x64.ActiveCfg = Release|x64
+		{3F2A9C41-8D67-4B12-9E33-5C1D0A7B2E11}.Release|x64.Build.0 = Release|x64
+		{7B5E1D92-4C38-46A7-B0F5-2D9E8A3C6142}.Debug|x64.ActiveCfg = Debug|x64
+		{7B5E1D92-4C38-46A7-B0F5-2D9E8A3C6142}.Debug|x64.Build.0 = Debug|x64
+		{7B5E1D92-4C38-46A7-B0F5-2D9E8A3C6142}.Release|x64.ActiveCfg = Release|x64
+		{7B5E1D92-4C38-46A7-B0F5-2D9E8A3C6142}.Release|x64.Build.0 = Release|x64
+		{9C4D2E63-1A85-4F70-8B26-7E3F5D9A0C33}.Debug|x64.ActiveCfg = Debug|x64
+		{9C4D2E63-1A85-4F70-8B26-7E3F5D9A0C33}.Debug|x64.Build.0 = Debug|x64
+		{9C4D2E63-1A85-4F70-8B26-7E3F5D9A0C33}.Release|x64.ActiveCfg = Release|x64
+		{9C4D2E63-1A85-4F70-8B26-7E3F5D9A0C33}.Release|x64.Build.0 = Release|x64
+		{D1A7F305-6B29-4E8C-A471-3C9B0E5D8F44}.Debug|x64.ActiveCfg = Debug|x64
+		{D1A7F305-6B29-4E8C-A471-3C9B0E5D8F44}.Debug|x64.Build.0 = Debug|x64
+		{D1A7F305-6B29-4E8C-A471-3C9B0E5D8F44}.Release|x64.ActiveCfg = Release|x64
+		{D1A7F305-6B29-4E8C-A471-3C9B0E5D8F44}.Release|x64.Build.0 = Release|x64
+		{2E8B6C57-9F41-4D3A-8C62-1B7E4A0D9F55}.Debug|x64.ActiveCfg = Debug|x64
+		{2E8B6C57-9F41-4D3A-8C62-1B7E4A0D9F55}.Debug|x64.Build.0 = Debug|x64
+		{2E8B6C57-9F41-4D3A-8C62-1B7E4A0D9F55}.Release|x64.ActiveCfg = Release|x64
+		{2E8B6C57-9F41-4D3A-8C62-1B7E4A0D9F55}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

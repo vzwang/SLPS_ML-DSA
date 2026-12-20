@@ -13,9 +13,6 @@
  *   7. Agent-Sign        - 代理签名
  *   8. Agent-Verify      - 代理签名验证
  *
- * 参考文献:
- *   - SLPS_scheme_20260417.tex
- *   - Dilithium / ML-DSA
  *
  * 域状态约定:
  *   - 标准域: 多项式系数在 [-Q, Q) 或 [0, Q) 范围内
@@ -37,7 +34,7 @@
 #include "symmetric.h"
 #include "fips202.h"
 
-/* ---- 基准测试插桩: 全局拒绝采样计数器 (bench.c 使用) ----
+/* ---- 全局拒绝采样计数器 (bench.c 使用) ----
  * slps_rej_user_sign  : slps_user_sign 的拒绝采样循环迭代次数
  * slps_rej_authorize  : slps_principal_authorize_agent 的拒绝采样循环迭代次数
  * slps_rej_agent_sign : slps_agent_sign 的拒绝采样循环迭代次数
@@ -45,6 +42,126 @@
 unsigned long long slps_rej_user_sign  = 0;
 unsigned long long slps_rej_authorize  = 0;
 unsigned long long slps_rej_agent_sign = 0;
+
+/* H2/H3 domain separation in the revised pseudocode. */
+static void slps_hash_start(keccak_state *st, uint8_t domain)
+{
+  shake256_init(st);
+  shake256_absorb(st, &domain, 1);
+}
+
+static void slps_mu_user(uint8_t out[CRHBYTES], const uint8_t tr[TRBYTES],
+                         const uint8_t *m, size_t mlen)
+{
+  keccak_state st;
+  slps_hash_start(&st, 0x00);
+  shake256_absorb(&st, tr, TRBYTES);
+  if (mlen) shake256_absorb(&st, m, mlen);
+  shake256_finalize(&st);
+  shake256_squeeze(out, CRHBYTES, &st);
+}
+
+static void slps_mu_authorize(uint8_t out[CRHBYTES],
+                              const uint8_t trp[TRBYTES], const uint8_t tra[TRBYTES],
+                              const uint8_t idp[SEEDBYTES], const uint8_t ida[SEEDBYTES],
+                              const uint8_t *mw, size_t mwlen)
+{
+  keccak_state st;
+  slps_hash_start(&st, 0x01);
+  shake256_absorb(&st, trp, TRBYTES);
+  shake256_absorb(&st, tra, TRBYTES);
+  shake256_absorb(&st, idp, SEEDBYTES);
+  shake256_absorb(&st, ida, SEEDBYTES);
+  if (mwlen) shake256_absorb(&st, mw, mwlen);
+  shake256_finalize(&st);
+  shake256_squeeze(out, CRHBYTES, &st);
+}
+
+static void slps_mu_agent(uint8_t out[CRHBYTES], const uint8_t tra[TRBYTES],
+                          const uint8_t cidp[SLPS_CIDBYTES], const uint8_t *m, size_t mlen)
+{
+  keccak_state st;
+  slps_hash_start(&st, 0x02);
+  shake256_absorb(&st, tra, TRBYTES);
+  shake256_absorb(&st, cidp, SLPS_CIDBYTES);
+  if (mlen) shake256_absorb(&st, m, mlen);
+  shake256_finalize(&st);
+  shake256_squeeze(out, CRHBYTES, &st);
+}
+
+static void slps_mask_seed(uint8_t out[CRHBYTES], uint8_t domain,
+                           const uint8_t key[SEEDBYTES], const uint8_t mu[CRHBYTES])
+{
+  keccak_state st;
+  slps_hash_start(&st, domain);
+  shake256_absorb(&st, key, SEEDBYTES);
+  shake256_absorb(&st, mu, CRHBYTES);
+  shake256_finalize(&st);
+  shake256_squeeze(out, CRHBYTES, &st);
+}
+
+/* Canonical K*N signed 32-bit little-endian coefficients. In particular, encode
+ * the full HighBits(w_A)+HighBits(w'_P) sum, without a 4/6-bit truncation. */
+static void slps_hash_challenge(uint8_t out[SLPS_CIDBYTES], uint8_t domain,
+                                const uint8_t mu[CRHBYTES], const polyveck *w1)
+{
+  keccak_state st;
+  uint8_t row[4 * N];
+  unsigned int i, j, b;
+  slps_hash_start(&st, domain);
+  shake256_absorb(&st, mu, CRHBYTES);
+  for (i = 0; i < K; ++i) {
+    for (j = 0; j < N; ++j) {
+      uint32_t value = (uint32_t)w1->vec[i].coeffs[j];
+      for (b = 0; b < 4; ++b)
+        row[4 * j + b] = (uint8_t)(value >> (8 * b));
+    }
+    shake256_absorb(&st, row, sizeof(row));
+  }
+  shake256_finalize(&st);
+  shake256_squeeze(out, SLPS_CIDBYTES, &st);
+}
+
+/* SampleInBall takes exactly the scheme's 32-byte H3 output in all modes. */
+static void slps_sample_in_ball(poly *c, const uint8_t seed[SLPS_CIDBYTES])
+{
+  unsigned int i, b, pos = 8;
+  uint64_t signs = 0;
+  uint8_t buf[SHAKE256_RATE];
+  keccak_state st;
+  shake256_init(&st);
+  shake256_absorb(&st, seed, SLPS_CIDBYTES);
+  shake256_finalize(&st);
+  shake256_squeezeblocks(buf, 1, &st);
+  for (i = 0; i < 8; ++i)
+    signs |= (uint64_t)buf[i] << (8 * i);
+  memset(c, 0, sizeof(*c));
+  for (i = N - TAU; i < N; ++i) {
+    do {
+      if (pos >= SHAKE256_RATE) {
+        shake256_squeezeblocks(buf, 1, &st);
+        pos = 0;
+      }
+      b = buf[pos++];
+    } while (b > i);
+    c->coeffs[i] = c->coeffs[b];
+    c->coeffs[b] = 1 - 2 * (int32_t)(signs & 1);
+    signs >>= 1;
+  }
+}
+
+/* kappa is already a polynomial nonce: use kappa+i, not L*kappa+i. */
+static int slps_expand_mask(polyvecl *y, const uint8_t seed[CRHBYTES], uint32_t kappa)
+{
+  unsigned int i;
+  if (kappa > UINT16_MAX - (L - 1))
+    return -1;
+  for (i = 0; i < L; ++i)
+    poly_uniform_gamma1(&y->vec[i], seed, (uint16_t)(kappa + i));
+  return 0;
+}
+
+
 
 
 /*===============================================================
@@ -110,7 +227,6 @@ int slps_user_key_gen(uint8_t* pk,
   uint8_t theta[CRHBYTES];                  /* theta = H2(xi || IDi) */
   uint8_t tr[TRBYTES];
   uint8_t rho_buf[SEEDBYTES];
-  unsigned int i;
   keccak_state state;
   polyvecl mat[K], s1, s1hat;
   polyveck s2, t;
@@ -191,12 +307,12 @@ int slps_user_key_gen(uint8_t* pk,
  * slps_user_sign —— User-Sign: 用户签名
  *
  * 伪代码对应 (Algorithm User-Sign):
- *   mu = H2(tr_IDi || M)
- *   nu1 = H2(K_IDi || mu)
+ *   mu = H2(0x00 || tr_IDi || M)
+ *   nu1 = H2(0x00 || K_IDi || mu)
  *   y = ExpandMask(nu1, kappa)
  *   w = A * y
  *   w1 = HighBits(w, 2*gamma2)
- *   ~c = H3(mu || w1)
+ *   ~c = H3(0x00 || mu || w1)
  *   c = SampleInBall(~c)
  *   z = y + c * s1_IDi
  *   r0 = LowBits(w - c * s2_IDi, 2*gamma2)
@@ -215,23 +331,22 @@ int slps_user_key_gen(uint8_t* pk,
  *===============================================================*/
 int slps_user_sign(uint8_t* sigma,
                    const uint8_t* m,
-                   const uint8_t mlen,
+                   size_t mlen,
                    const uint8_t* params,
                    const uint8_t* sk,
                    const uint8_t* seed)
 {
+  (void)seed; /* Deterministic per the pseudocode. */
   uint8_t databuf[TRBYTES + 2 * CRHBYTES + SEEDBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
   uint8_t tr[TRBYTES];
   uint8_t key[SEEDBYTES];
   uint8_t rho[SEEDBYTES];
-  uint8_t cid[CTILDEBYTES];
+  uint8_t cid[SLPS_CIDBYTES];
   uint8_t *mu, *nu1;
-  uint16_t nonce = 0;
+  uint32_t nonce = 0;
   unsigned int rej_count = 0;
-  keccak_state state;
   polyvecl mat[K], s1, y, z;
-  polyveck s2, t, w, w1, w0;
+  polyveck s2, w, w1, w0;
   poly cp;
   polyvecl yhat;
 
@@ -246,19 +361,11 @@ int slps_user_sign(uint8_t* sigma,
   slps_unpack_params(rho, params);
   polyvec_matrix_expand(mat, rho);
 
-  /* Step 3: 计算 mu = H2(tr || M) */
-  shake256_init(&state);
-  shake256_absorb(&state, tr, TRBYTES);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  /* Step 3: 计算 mu = H2(0x00 || tr || M) */
+  slps_mu_user(mu, tr, m, mlen);
 
-  /* Step 4: 计算 nu1 = H2(key || mu) */
-  shake256_init(&state);
-  shake256_absorb(&state, key, SEEDBYTES);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(nu1, CRHBYTES, &state);
+  /* Step 4: nu1 = H2(0x00 || key || mu) */
+  slps_mask_seed(nu1, 0x00, key, mu);
 
   /* Step 5: s1 和 s2 转换到 NTT 域 */
   polyvecl_ntt(&s1);
@@ -268,7 +375,8 @@ int slps_user_sign(uint8_t* sigma,
 rej:
   rej_count++;
   /* 采样遮掩向量 y */
-  polyvecl_uniform_gamma1(&y, nu1, nonce);
+  if (slps_expand_mask(&y, nu1, nonce) != 0)
+    return -1;
   nonce = nonce + L;
 
   /* 计算 w = A * y */
@@ -281,17 +389,12 @@ rej:
   /* 分解 w -> (w1, w0) */
   polyveck_caddq(&w);
   polyveck_decompose(&w1, &w0, &w);
-  polyveck_pack_w1(w1buf, &w1);
 
-  /* 计算挑战 ~c = H3(mu || w1) */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(cid, CTILDEBYTES, &state);
+  /* 计算挑战 ~c = H3(0x00 || mu || w1) */
+  slps_hash_challenge(cid, 0x00, mu, &w1);
 
   /* c = SampleInBall(~c) */
-  poly_challenge(&cp, cid);
+  slps_sample_in_ball(&cp, cid);
   poly_ntt(&cp);
 
   /* 计算 z = y + c * s1 */
@@ -313,8 +416,11 @@ rej:
     polyveck_pointwise_poly_montgomery(&cs2, &cp, &s2);
     polyveck_reduce(&cs2);
     polyveck_invntt_tomont(&cs2);
-    polyveck_sub(&w0, &w0, &cs2);
-    polyveck_reduce(&w0);
+    polyveck wr, wr1;
+    polyveck_sub(&wr, &w, &cs2);
+    polyveck_reduce(&wr);
+    polyveck_caddq(&wr);
+    polyveck_decompose(&wr1, &w0, &wr);
   }
 
   /* 拒绝采样检查 #2: ||r0||_inf < GAMMA2 - BETA */
@@ -334,10 +440,10 @@ rej:
  *
  * 伪代码对应 (Algorithm User-Verify):
  *   tr = H1(rho || t_IDi)
- *   mu = H2(tr || M)
+ *   mu = H2(0x00 || tr || M)
  *   c = SampleInBall(~c)
  *   w'1 = HighBits(A*z - c*t_IDi, 2*gamma2)
- *   ~c' = H3(mu || w'1)
+ *   ~c' = H3(0x00 || mu || w'1)
  *   if ||z||_inf < gamma1 - beta and ~c = ~c': Verify = True
  *
  * 代码作用:
@@ -349,7 +455,7 @@ rej:
  *   A*z - c*t: 标准域, invntt 后需 caddq
  *===============================================================*/
 int slps_user_verify(const uint8_t* m,
-                     const uint8_t mlen,
+                     size_t mlen,
                      const uint8_t* sigma,
                      const uint8_t* params,
                      const uint8_t* pk)
@@ -358,8 +464,7 @@ int slps_user_verify(const uint8_t* m,
   uint8_t tr[TRBYTES];
   uint8_t rho[SEEDBYTES];
   uint8_t *mu;
-  uint8_t cid[CTILDEBYTES], c2[CTILDEBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
+  uint8_t cid[SLPS_CIDBYTES], c2[SLPS_CIDBYTES];
   unsigned int i;
   keccak_state state;
   polyvecl mat[K], z;
@@ -390,15 +495,11 @@ int slps_user_verify(const uint8_t* m,
   shake256_finalize(&state);
   shake256_squeeze(tr, TRBYTES, &state);
 
-  /* Step 6: 计算 mu = H2(tr || M) */
-  shake256_init(&state);
-  shake256_absorb(&state, tr, TRBYTES);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  /* Step 6: 计算 mu = H2(0x00 || tr || M) */
+  slps_mu_user(mu, tr, m, mlen);
 
   /* Step 7: 解包 ~c 为多项式 c, 转换到 NTT 域 */
-  poly_challenge(&cp, cid);
+  slps_sample_in_ball(&cp, cid);
   poly_ntt(&cp);
 
   /* Step 8: 计算 w'1 = HighBits(A*z - c*t, 2*gamma2) */
@@ -422,17 +523,12 @@ int slps_user_verify(const uint8_t* m,
   /* 分解 az -> (az1, az0) */
   polyveck_caddq(&az);
   polyveck_decompose(&az1, &az0, &az);
-  polyveck_pack_w1(w1buf, &az1);
 
-  /* Step 9: 重新计算 ~c' = H3(mu || w'1) */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(c2, CTILDEBYTES, &state);
+  /* Step 9: 重新计算 ~c' = H3(0x00 || mu || w'1) */
+  slps_hash_challenge(c2, 0x00, mu, &az1);
 
   /* Step 10: 比较 ~c 和 ~c' */
-  for (i = 0; i < CTILDEBYTES; ++i)
+  for (i = 0; i < SLPS_CIDBYTES; ++i)
     if (cid[i] != c2[i])
       return -1;
 
@@ -445,16 +541,16 @@ int slps_user_verify(const uint8_t* m,
  *
  * 伪代码对应 (Algorithm Principal-Authorize-Agent):
  *   tr_IDa = H1(rho || t_IDa)
- *   mu_IDp = H2(tr_IDp || tr_IDa || IDp || IDa)
- *   nu2 = H2(K_IDp || mu_IDp)
+ *   mu_IDp = H2(0x01 || tr_IDp || tr_IDa || IDp || IDa || mw)
+ *   nu2 = H2(0x01 || K_IDp || mu_IDp)
  *   y_IDp = ExpandMask(nu2, kappa)
  *   w_IDp = A * y_IDp
  *   w1_IDp = HighBits(w_IDp, 2*gamma2)
- *   ~c_IDp = H3(mu_IDp || w1_IDp)
+ *   ~c_IDp = H3(0x01 || mu_IDp || w1_IDp)
  *   c_IDp = SampleInBall(~c_IDp)
  *   z_IDp = y_IDp + c_IDp * s1_IDp
  *   r0_IDp = LowBits(w_IDp - c_IDp * s2_IDp, 2*gamma2)
- *   T_IDp = (IDp, IDa, ~c_IDp, z_IDp)
+ *   T_IDp = (IDp, IDa, mw, ~c_IDp, z_IDp)
  *
  * 代码作用:
  *   授权者使用自己的私钥 sk_IDp, 为代理者生成授权凭证 T_IDp。
@@ -465,29 +561,35 @@ int slps_user_verify(const uint8_t* m,
  *   z_IDp: 标准域
  *   w1_IDp: w 的高 bits, 用于生成挑战
  *===============================================================*/
-int slps_principal_authorize_agent(uint8_t* t,
+int slps_principal_authorize_agent(uint8_t* t, size_t capacity, size_t *tlen,
                                    const uint8_t* params,
                                    const uint8_t* sk,
                                    const uint8_t* idp,
                                    const uint8_t* ida,
                                    const uint8_t* pka,
+                                   const uint8_t* mw, size_t mwlen,
                                    const uint8_t* seed)
 {
+  (void)seed; /* Deterministic per the pseudocode. */
   uint8_t databuf[TRBYTES + 2 * CRHBYTES];
   uint8_t tra[TRBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
   uint8_t key[SEEDBYTES];
   uint8_t trp[TRBYTES];
   uint8_t rho[SEEDBYTES];
-  uint8_t cidp[CTILDEBYTES];
+  uint8_t cidp[SLPS_CIDBYTES];
   uint8_t *mu, *nu2;
-  uint16_t nonce = 0;
+  uint32_t nonce = 0;
   unsigned int rej_count = 0;
   keccak_state state;
   polyvecl mat[K], s1p, yp, zip;
   polyveck s2p, tp, wa, wa1, wa0;
   poly cp;
   polyvecl yphat;
+
+  if (tlen) *tlen = 0;
+  if (!tlen || !t || !slps_credential_bytes(mwlen) ||
+      capacity < slps_credential_bytes(mwlen) || (mwlen && !mw))
+    return -1;
 
   /* 解析布局 */
   mu  = databuf;
@@ -514,22 +616,12 @@ int slps_principal_authorize_agent(uint8_t* t,
     shake256_squeeze(tra, TRBYTES, &state);
   }
 
-  /* Step 5: 计算 mu_IDp = H2(tr_IDp || tr_IDa || IDp || IDa) */
+  /* Step 5: 计算 mu_IDp = H2(0x01 || tr_IDp || tr_IDa || IDp || IDa || mw) */
   /* trp 是授权者自己的追踪值, 从 sk 解包得到 */
-  shake256_init(&state);
-  shake256_absorb(&state, trp, TRBYTES);
-  shake256_absorb(&state, tra, TRBYTES);
-  shake256_absorb(&state, idp, SEEDBYTES);
-  shake256_absorb(&state, ida, SEEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  slps_mu_authorize(mu, trp, tra, idp, ida, mw, mwlen);
 
-  /* Step 6: 计算 nu2 = H2(K_IDp || mu_IDp) */
-  shake256_init(&state);
-  shake256_absorb(&state, key, SEEDBYTES);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(nu2, CRHBYTES, &state);
+  /* Step 6: 计算 nu2 = H2(0x01 || K_IDp || mu_IDp) */
+  slps_mask_seed(nu2, 0x01, key, mu);
 
   /* Step 7: s1p 和 s2p 转换到 NTT 域 */
   polyvecl_ntt(&s1p);
@@ -539,7 +631,8 @@ int slps_principal_authorize_agent(uint8_t* t,
 rej:
   rej_count++;
   /* 采样遮掩向量 yp */
-  polyvecl_uniform_gamma1(&yp, nu2, nonce);
+  if (slps_expand_mask(&yp, nu2, nonce) != 0)
+    return -1;
   nonce = nonce + L;
 
   /* 计算 w_IDp = A * yp */
@@ -552,17 +645,12 @@ rej:
   /* 分解 wa -> (wa1, wa0) */
   polyveck_caddq(&wa);
   polyveck_decompose(&wa1, &wa0, &wa);
-  polyveck_pack_w1(w1buf, &wa1);
 
-  /* 计算挑战 ~c_IDp = H3(mu_IDp || w1_IDp) */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(cidp, CTILDEBYTES, &state);
+  /* 计算挑战 ~c_IDp = H3(0x01 || mu_IDp || w1_IDp) */
+  slps_hash_challenge(cidp, 0x01, mu, &wa1);
 
   /* c_IDp = SampleInBall(~c_IDp) */
-  poly_challenge(&cp, cidp);
+  slps_sample_in_ball(&cp, cidp);
   poly_ntt(&cp);
 
   /* 计算 z_IDp = yp + c_IDp * s1p */
@@ -596,8 +684,9 @@ rej:
   if (polyveck_chknorm(&wa0, GAMMA2 - BETA))
     goto rej;
 
-  /* Step 9: 打包凭证 T_IDp = (IDp, IDa, ~c_IDp, z_IDp) */
-  slps_pack_tidp(t, idp, ida, cidp, &zip);
+  /* Step 9: 打包凭证 T_IDp = (IDp, IDa, mw, ~c_IDp, z_IDp) */
+  if (slps_pack_tidp(t, capacity, tlen, idp, ida, mw, mwlen, cidp, &zip) != 0)
+    return -1;
 
   slps_rej_authorize += rej_count;
   return 0;
@@ -610,10 +699,10 @@ rej:
  * 伪代码对应 (Algorithm Credential-Verify):
  *   tr_IDp = H1(rho || t_IDp)
  *   tr_IDa = H1(rho || t_IDa)
- *   mu_IDp = H2(tr_IDp || tr_IDa || IDp || IDa)
+ *   mu_IDp = H2(0x01 || tr_IDp || tr_IDa || IDp || IDa || mw)
  *   c_IDp = SampleInBall(~c_IDp)
  *   w'1_IDp = HighBits(A*z_IDp - c_IDp*t_IDp, 2*gamma2)
- *   ~c'_IDp = H3(mu_IDp || w'1_IDp)
+ *   ~c'_IDp = H3(0x01 || mu_IDp || w'1_IDp)
  *   if ||z_IDp||_inf < gamma1 - beta and ~c_IDp = ~c'_IDp: Verify = True
  *
  * 代码作用:
@@ -623,7 +712,7 @@ rej:
  *   z_IDp: 标准域, unpack 后
  *   t:     标准域, unpack 后
  *===============================================================*/
-int slps_credential_verify(const uint8_t* t,
+int slps_credential_verify(const uint8_t* t, size_t tlen,
                           const uint8_t* params,
                           const uint8_t* pkp,
                           const uint8_t* pka,
@@ -634,9 +723,10 @@ int slps_credential_verify(const uint8_t* t,
   uint8_t trp[TRBYTES], tra[TRBYTES];
   uint8_t rho[SEEDBYTES];
   uint8_t idp_in[SEEDBYTES], ida_in[SEEDBYTES];
+  const uint8_t *mw;
+  size_t mwlen;
   uint8_t *mu;
-  uint8_t cidp[CTILDEBYTES], cidp2[CTILDEBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
+  uint8_t cidp[SLPS_CIDBYTES], cidp2[SLPS_CIDBYTES];
   unsigned int i;
   keccak_state state;
   polyvecl mat[K], zip;
@@ -646,17 +736,18 @@ int slps_credential_verify(const uint8_t* t,
   /* 解析布局 */
   mu = databuf;
 
-  /* Step 1: 解包凭证 T_IDp = (IDp, IDa, ~c_IDp, z_IDp) */
-  slps_unpack_tidp(idp_in, ida_in, cidp, &zip, t);
+  /* Step 1: 解包凭证 T_IDp = (IDp, IDa, mw, ~c_IDp, z_IDp) */
+  if (slps_unpack_tidp(idp_in, ida_in, &mw, &mwlen, cidp, &zip, t, tlen) != 0)
+    return -1;
 
   /* Step 2: 检查 z_IDp 的范数 ||z_IDp||_inf < GAMMA1 - BETA */
   if (polyvecl_chknorm(&zip, GAMMA1 - BETA))
     return -1;
 
   /* Step 2b: 校验凭证中的身份与输入身份一致 */
-  if (memcmp(idp_in, idp, SEEDBYTES) != 0)
+  if (idp && memcmp(idp_in, idp, SEEDBYTES) != 0)
     return -1;
-  if (memcmp(ida_in, ida, SEEDBYTES) != 0)
+  if (ida && memcmp(ida_in, ida, SEEDBYTES) != 0)
     return -1;
 
   /* Step 3: 解包公钥 pkp = t_IDp 和 pka = t_IDa */
@@ -685,17 +776,11 @@ int slps_credential_verify(const uint8_t* t,
     shake256_squeeze(tra, TRBYTES, &state);
   }
 
-  /* Step 6: 计算 mu_IDp = H2(tr_IDp || tr_IDa || IDp || IDa) */
-  shake256_init(&state);
-  shake256_absorb(&state, trp, TRBYTES);
-  shake256_absorb(&state, tra, TRBYTES);
-  shake256_absorb(&state, idp, SEEDBYTES);
-  shake256_absorb(&state, ida, SEEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  /* Step 6: 计算 mu_IDp = H2(0x01 || tr_IDp || tr_IDa || IDp || IDa || mw) */
+  slps_mu_authorize(mu, trp, tra, idp_in, ida_in, mw, mwlen);
 
   /* Step 7: 解包 ~c_IDp 为多项式 c, 转换到 NTT 域 */
-  poly_challenge(&cp, cidp);
+  slps_sample_in_ball(&cp, cidp);
   poly_ntt(&cp);
 
   /* Step 8: 计算 w'1_IDp = HighBits(A*z_IDp - c_IDp*t_IDp, 2*gamma2) */
@@ -719,17 +804,12 @@ int slps_credential_verify(const uint8_t* t,
   /* 分解 az -> (az1, az0) */
   polyveck_caddq(&az);
   polyveck_decompose(&az1, &az0, &az);
-  polyveck_pack_w1(w1buf, &az1);
 
-  /* Step 9: 重新计算 ~c'_IDp = H3(mu_IDp || w'1_IDp) */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(cidp2, CTILDEBYTES, &state);
+  /* Step 9: 重新计算 ~c'_IDp = H3(0x01 || mu_IDp || w'1_IDp) */
+  slps_hash_challenge(cidp2, 0x01, mu, &az1);
 
   /* Step 10: 比较 ~c_IDp 和 ~c'_IDp */
-  for (i = 0; i < CTILDEBYTES; ++i)
+  for (i = 0; i < SLPS_CIDBYTES; ++i)
     if (cidp[i] != cidp2[i])
       return -1;
 
@@ -743,12 +823,12 @@ int slps_credential_verify(const uint8_t* t,
  * 伪代码对应 (Algorithm Agent-Sign):
  *   c_IDp = SampleInBall(~c_IDp)
  *   w'1_IDp = HighBits(A*z_IDp - c_IDp*t_IDp, 2*gamma2)
- *   mu_IDa = H2(tr_IDa || M)
- *   nu3 = H2(K_IDa || mu)           <-- 注: 伪代码写 mu, 实际是 mu_IDa
+ *   mu_IDa = H2(0x02 || tr_IDa || cidp || M)
+ *   nu3 = H2(0x02 || K_IDa || mu_IDa)
  *   y_IDa = ExpandMask(nu3, kappa)
  *   w_IDa = A * y_IDa
  *   w1_a = HighBits(w_IDa, 2*gamma2) + w'1_IDp
- *   ~c_IDa = H3(mu_IDa || w1_a)
+ *   ~c_IDa = H3(0x02 || mu_IDa || w1_a)
  *   c_IDa = SampleInBall(~c_IDa)
  *   z_IDa = y_IDa + c_IDa * s1_IDa
  *   r0_IDa = LowBits(w_IDa - c_IDa * s2_IDa, 2*gamma2)
@@ -771,31 +851,32 @@ int slps_credential_verify(const uint8_t* t,
  *===============================================================*/
 int slps_agent_sign(uint8_t* sig,
                     const uint8_t* m,
-                    const uint8_t mlen,
+                    size_t mlen,
                     const uint8_t* params,
-                    const uint8_t* t,
+                    const uint8_t* t, size_t tlen,
                     const uint8_t* pkp,
                     const uint8_t* sk,
                     const uint8_t* seed)
 {
+  (void)seed; /* Deterministic per the pseudocode. */
   uint8_t databuf[TRBYTES + 2 * CRHBYTES];
   uint8_t tra[TRBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
   uint8_t w1idpbuf[K * POLYW1_PACKEDBYTES];
   uint8_t key[SEEDBYTES];
   uint8_t trp[TRBYTES];
   uint8_t rho[SEEDBYTES];
   uint8_t idp_in[SEEDBYTES];
   uint8_t ida_in[SEEDBYTES];
+  const uint8_t *mw;
+  size_t mwlen;
   uint8_t *mu, *nu3;
-  uint8_t cidp_bytes[CTILDEBYTES], cida_bytes[CTILDEBYTES];
-  uint16_t nonce = 0;
+  uint8_t cidp_bytes[SLPS_CIDBYTES], cida_bytes[SLPS_CIDBYTES];
+  uint32_t nonce = 0;
   unsigned int rej_count = 0;
-  keccak_state state;
   polyvecl mat[K], s1, y, za_id, za, zip;
   polyveck tpidp;
-  polyveck wa, wa1, wa0, cs2, hw;
-  polyveck az_idp, b, w1a, w_full, w_minus_cs2, w_for_decompose, w_tmp;
+  polyveck wa1, wa0, cs2, hw;
+  polyveck az_idp, w1a, w_full, w_minus_cs2, w_for_decompose, w_tmp;
   poly cp, cidp;
   polyvecl yhat;
 
@@ -803,9 +884,11 @@ int slps_agent_sign(uint8_t* sig,
   mu  = databuf;
   nu3 = mu + CRHBYTES;
 
-  /* Step 1: 解包凭证 T_IDp = (IDp, IDa, ~c_IDp, z_IDp) */
-  slps_unpack_tidp(idp_in, ida_in, cidp_bytes, &za_id, t);
-  poly_challenge(&cidp, cidp_bytes);
+  /* Step 1: 解包凭证 T_IDp = (IDp, IDa, mw, ~c_IDp, z_IDp) */
+  if (slps_unpack_tidp(idp_in, ida_in, &mw, &mwlen, cidp_bytes, &za_id, t, tlen) != 0)
+    return -1;
+  zip = za_id;
+  slps_sample_in_ball(&cidp, cidp_bytes);
   poly_ntt(&cidp);
 
   /* Step 2: 解包授权者公钥 pkp = t_IDp */
@@ -845,19 +928,11 @@ int slps_agent_sign(uint8_t* sig,
     }
   }
 
-  /* Step 7: 计算 mu_IDa = H2(tr_IDa || M) */
-  shake256_init(&state);
-  shake256_absorb(&state, tra, TRBYTES);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  /* Step 7: 计算 mu_IDa = H2(0x02 || tr_IDa || cidp || M) */
+  slps_mu_agent(mu, tra, cidp_bytes, m, mlen);
 
-  /* Step 8: 计算 nu3 = H2(K_IDa || mu_IDa) */
-  shake256_init(&state);
-  shake256_absorb(&state, key, SEEDBYTES);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(nu3, CRHBYTES, &state);
+  /* Step 8: 计算 nu3 = H2(0x02 || K_IDa || mu_IDa) */
+  slps_mask_seed(nu3, 0x02, key, mu);
 
   /* Step 9: s1 和 s2 转换到 NTT 域 */
   polyvecl_ntt(&s1);
@@ -867,7 +942,8 @@ int slps_agent_sign(uint8_t* sig,
 rej:
   rej_count++;
   /* 采样遮掩向量 y */
-  polyvecl_uniform_gamma1(&y, nu3, nonce);
+  if (slps_expand_mask(&y, nu3, nonce) != 0)
+    return -1;
   nonce = nonce + L;
 
   /* 计算 w_IDa = A * y，同时保留完整 w 用于 w - c*s2 */
@@ -886,25 +962,20 @@ rej:
   {
     sclls_polyveck_unpack_w1(&w1a, w1idpbuf);
     polyveck_add(&w1a, &w1a, &wa1);
-    polyveck_pack_w1(w1buf, &w1a);
   }
 
-  /* 计算挑战 ~c_IDa = H3(mu_IDa || w1_a) */
+  /* 计算挑战 ~c_IDa = H3(0x02 || mu_IDa || w1_a) */
   {
-    uint8_t cida_tmp[CTILDEBYTES];
+    uint8_t cida_tmp[SLPS_CIDBYTES];
     unsigned int j;
-    shake256_init(&state);
-    shake256_absorb(&state, mu, CRHBYTES);
-    shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-    shake256_finalize(&state);
-    shake256_squeeze(cida_tmp, CTILDEBYTES, &state);
+    slps_hash_challenge(cida_tmp, 0x02, mu, &w1a);
 
     /* c_IDa = SampleInBall(~c_IDa) */
-    poly_challenge(&cp, cida_tmp);
+    slps_sample_in_ball(&cp, cida_tmp);
     poly_ntt(&cp);
 
     /* 保存 ~c_IDa 供 Step 13 打包签名使用 */
-    for (j = 0; j < CTILDEBYTES; ++j)
+    for (j = 0; j < SLPS_CIDBYTES; ++j)
       cida_bytes[j] = cida_tmp[j];
   }
 
@@ -941,8 +1012,6 @@ rej:
 
   /* Step 11: 计算 z_a = z_IDa + z_IDp */
   {
-    uint8_t ida_tmp[SEEDBYTES];
-    slps_unpack_tidp(idp_in, ida_tmp, cidp_bytes, &zip, t);
     polyvecl_add(&za, &za_id, &zip);
   }
 
@@ -976,8 +1045,8 @@ rej:
  *   c_IDp = SampleInBall(~c_IDp)
  *   c_IDa = SampleInBall(~c_IDa)
  *   w'1_a = HighBits(A*z_a - c_IDp*t_IDp - c_IDa*t_IDa, 2*gamma2) - h_w
- *   mu_IDa = H2(tr_IDa || M)
- *   ~c'_IDa = H3(mu_IDa || w'1_IDa)
+ *   mu_IDa = H2(0x02 || tr_IDa || cidp || M)
+ *   ~c'_IDa = H3(0x02 || mu_IDa || w'1_IDa)
  *   if ||z_a||_inf < 2*gamma1 - 2*beta and ~c_IDa = ~c'_IDa: Verify = True
  *
  * 代码作用:
@@ -990,7 +1059,7 @@ rej:
  *   w'1_a = HighBits(...) - h_w: 恢复的 w1 向量
  *===============================================================*/
 int slps_agent_verify(const uint8_t* m,
-                      const uint8_t mlen,
+                      size_t mlen,
                       const uint8_t* sig,
                       const uint8_t* params,
                       const uint8_t* pkp,
@@ -998,12 +1067,13 @@ int slps_agent_verify(const uint8_t* m,
                       const uint8_t* ida,
                       const uint8_t* idp)
 {
+  (void)ida;
+  (void)idp;
   uint8_t databuf[TRBYTES + CRHBYTES];
   uint8_t tr[TRBYTES];
   uint8_t rho[SEEDBYTES];
   uint8_t *mu;
-  uint8_t cidp[CTILDEBYTES], cida[CTILDEBYTES], c2[CTILDEBYTES];
-  uint8_t w1buf[K * POLYW1_PACKEDBYTES];
+  uint8_t cidp[SLPS_CIDBYTES], cida[SLPS_CIDBYTES], c2[SLPS_CIDBYTES];
   unsigned int i;
   keccak_state state;
   polyvecl mat[K], za;
@@ -1041,17 +1111,13 @@ int slps_agent_verify(const uint8_t* m,
     shake256_squeeze(tr, TRBYTES, &state);
   }
 
-  /* Step 6: 计算 mu_IDa = H2(tr_IDa || M) */
-  shake256_init(&state);
-  shake256_absorb(&state, tr, TRBYTES);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  /* Step 6: 计算 mu_IDa = H2(0x02 || tr_IDa || cidp || M) */
+  slps_mu_agent(mu, tr, cidp, m, mlen);
 
   /* Step 7: 解包挑战 c_IDp 和 c_IDa, 转换到 NTT 域 */
-  poly_challenge(&cidpp, cidp);
+  slps_sample_in_ball(&cidpp, cidp);
   poly_ntt(&cidpp);
-  poly_challenge(&cp, cida);
+  slps_sample_in_ball(&cp, cida);
   poly_ntt(&cp);
 
   /* Step 8: 计算 w'1_a = HighBits(A*z_a - c_IDp*t_IDp - c_IDa*t_IDa, 2*gamma2) - h_w */
@@ -1087,20 +1153,15 @@ int slps_agent_verify(const uint8_t* m,
   polyveck_caddq(&az);
   polyveck_decompose(&az1, &az0, &az);
   polyveck_sub(&az1, &az1, &hw);
-  polyveck_pack_w1(w1buf, &az1);
 
-  /* Step 9: 计算 ~c'_IDa = H3(mu_IDa || w'1_a) */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, w1buf, K * POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(c2, CTILDEBYTES, &state);
+  /* Step 9: cida' = H3(0x02 || mu_A || w1'_a). */
+  slps_hash_challenge(c2, 0x02, mu, &az1);
 
   /* Step 10: 比较 ~c_IDa 和 ~c'_IDa */
-  for (i = 0; i < CTILDEBYTES; ++i)
+  for (i = 0; i < SLPS_CIDBYTES; ++i)
     if (cida[i] != c2[i])
       break;
-  if (i < CTILDEBYTES)
+  if (i < SLPS_CIDBYTES)
   {
     return -1;
   }
