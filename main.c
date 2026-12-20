@@ -14,18 +14,31 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <time.h>
+#endif
 #include "params.h"
 #include "slps.h"
 #include "slps_packing.h"
 
+/* Explicit delegation warrant used by the examples and benchmark inputs. */
+static const uint8_t g_warrant[] = "SLPS warrant: delegate signing";
+
 /* 高精度计时辅助函数 (QueryPerformanceCounter) */
 static int64_t get_time_us(void)
 {
+#ifdef _WIN32
     LARGE_INTEGER freq, counter;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
     return (int64_t)(counter.QuadPart * 1000000 / freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+#endif
 }
 
 /* 将微秒差值换算为毫秒并打印 */
@@ -38,10 +51,10 @@ int main(void)
 {
     /* 随机种子 */
     uint8_t seed[SEEDBYTES] = {
-        0x56, 0xBE, 0xCD, 0xFA, 0x6C, 0x82, 0x7D, 0xD5,
-        0xB2, 0xAC, 0xE7, 0x18, 0xAC, 0x8A, 0x71, 0xFD,
-        0xB2, 0x25, 0x49, 0xFD, 0xA2, 0xDF, 0xAC, 0xC9,
-        0xB0, 0xD4, 0x97, 0xCA, 0x8E, 0xFC, 0x12, 0xCE
+        0xCB, 0xB8, 0x15, 0x2F, 0x8A, 0x89, 0x01, 0xCE,
+        0x2B, 0x5B, 0x5A, 0xD5, 0x0E, 0xA1, 0xB0, 0x02,
+        0x8C, 0x5C, 0x3E, 0xC9, 0xF5, 0xD0, 0xA1, 0xD5,
+        0x4B, 0x18, 0xB4, 0xBF, 0x55, 0xBF, 0xE6, 0x2D
     };
     uint8_t rnd[SEEDBYTES] = {
         0x2F, 0xA0, 0x7D, 0x7C, 0x60, 0x29, 0x40, 0x6B,
@@ -72,7 +85,8 @@ int main(void)
     uint8_t ska[SLPS_SKIDBYTES];
 
     /* 代理凭证 T_IDp */
-    uint8_t t_idp[SLPS_TIDPBYTES];
+    uint8_t t_idp[SLPS_TIDPBYTES + sizeof(g_warrant) - 1];
+    size_t t_idp_len = 0;
 
     /* 签名 */
     uint8_t user_sig[SLPS_USERSIGBYTES];
@@ -90,7 +104,11 @@ int main(void)
         struct tm tm_local;
         char timestr[80];
         time(&now);
+        #ifdef _WIN32
         if (localtime_s(&tm_local, &now) == 0 &&
+        #else
+        if (localtime_r(&now, &tm_local) != NULL &&
+        #endif
             strftime(timestr, sizeof(timestr), "%Y-%m-%d %H:%M:%S", &tm_local) > 0)
             printf("SLPS Test Start: %s\n", timestr);
     }
@@ -169,7 +187,7 @@ int main(void)
         slps_user_sign(user_sig, m, mlen, params, skp, rnd);
         t_end = get_time_us();
         printf("User-Sign: sigma_len = %d (expected %d)\n",
-               SLPS_USERSIGBYTES, CTILDEBYTES + L * POLYZ_PACKEDBYTES);
+               SLPS_USERSIGBYTES, SLPS_CIDBYTES + L * POLYZ_PACKEDBYTES);
         print_time_ms("User-Sign", t_start, t_end);
 
         /* User-Verify */
@@ -201,11 +219,11 @@ int main(void)
         memcpy(rnd_p, rnd, SEEDBYTES);
         rnd_p[0] ^= 0x33;
         t_start = get_time_us();
-        slps_principal_authorize_agent(t_idp, params, skp, idp, ida, pka, rnd_p);
+        slps_principal_authorize_agent(t_idp, sizeof(t_idp), &t_idp_len, params, skp, idp, ida, pka,
+                                     g_warrant, sizeof(g_warrant) - 1, rnd_p);
         t_end = get_time_us();
-        printf("Principal-Authorize-Agent: T_IDp_len = %d (expected %d)\n",
-               SLPS_TIDPBYTES, SLPS_TIDP_IDBYTES + SLPS_TIDP_IDABYTES +
-               SLPS_CIDBYTES + L * POLYZ_PACKEDBYTES);
+        printf("Principal-Authorize-Agent: T_IDp_len = %zu (expected %zu)\n",
+               t_idp_len, slps_credential_bytes(sizeof(g_warrant) - 1));
         print_time_ms("Principal-Authorize-Agent", t_start, t_end);
     }
 
@@ -229,11 +247,12 @@ int main(void)
 
         memcpy(rnd_p, rnd, SEEDBYTES);
         rnd_p[0] ^= 0x33;
-        slps_principal_authorize_agent(t_idp, params, skp, idp, ida, pka, rnd_p);
+        slps_principal_authorize_agent(t_idp, sizeof(t_idp), &t_idp_len, params, skp, idp, ida, pka,
+                                     g_warrant, sizeof(g_warrant) - 1, rnd_p);
 
         /* Credential-Verify */
         t_start = get_time_us();
-        ret = slps_credential_verify(t_idp, params, pkp, pka, idp, ida);
+        ret = slps_credential_verify(t_idp, t_idp_len, params, pkp, pka, idp, ida);
         t_end = get_time_us();
         if (ret == 0)
             printf("Credential-Verify: SUCCESS\n");
@@ -264,13 +283,14 @@ int main(void)
         /* 授权凭证 */
         memcpy(rnd_p, rnd, SEEDBYTES);
         rnd_p[0] ^= 0x33;
-        slps_principal_authorize_agent(t_idp, params, skp, idp, ida, pka, rnd_p);
+        slps_principal_authorize_agent(t_idp, sizeof(t_idp), &t_idp_len, params, skp, idp, ida, pka,
+                                     g_warrant, sizeof(g_warrant) - 1, rnd_p);
 
         /* Agent-Sign */
         memcpy(rnd_a, rnd, SEEDBYTES);
         rnd_a[0] ^= 0x44;
         t_start = get_time_us();
-        slps_agent_sign(agent_sig, m, mlen, params, t_idp, pkp, ska, rnd_a);
+        slps_agent_sign(agent_sig, m, mlen, params, t_idp, t_idp_len, pkp, ska, rnd_a);
         t_end = get_time_us();
         printf("Agent-Sign: sig_len = %d (expected %d)\n",
                SLPS_SIGBYTES, SLPS_CIDBYTES + SLPS_CIDBYTES +
@@ -295,7 +315,7 @@ int main(void)
     printf("SLPS_PARAMSBYTES    = %d (rho)\n", SLPS_PARAMSBYTES);
     printf("SLPS_PKIDBYTES     = %d (t vector)\n", SLPS_PKIDBYTES);
     printf("SLPS_SKIDBYTES     = %d (key||tr||s1||s2)\n", SLPS_SKIDBYTES);
-    printf("SLPS_TIDPBYTES     = %d (IDp||IDa||cid||z)\n", SLPS_TIDPBYTES);
+    printf("credential_bytes   = %zu (IDp||IDa||mwlen||mw||cid||z)\n", t_idp_len);
     printf("SLPS_USERSIGBYTES  = %d (~c||z)\n", SLPS_USERSIGBYTES);
     printf("SLPS_SIGBYTES      = %d (~c_p||~c_a||z_a||hw)\n", SLPS_SIGBYTES);
 

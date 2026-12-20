@@ -6,8 +6,8 @@
  *   params      = rho[SEEDBYTES]
  *   pk_IDi     = t_IDi[0..K-1] (每个 SCLLS_POLYT_PACKEDBYTES 字节)
  *   sk_IDi     = key[SEEDBYTES] || tr[TRBYTES] || s1[0..L-1] || s2[0..K-1]
- *   T_IDp      = IDp[SEEDBYTES] || IDa[SEEDBYTES] || ~c_IDp[CTILDEBYTES] || z_IDp[0..L-1]
- *   sigma_IDa  = ~c_IDp[CTILDEBYTES] || ~c_IDa[CTILDEBYTES] || z_a[0..L-1] || h_w[0..K-1]
+ *   T_IDp      = IDp || IDa || uint64_le(mwlen) || mw || cidp || z_IDp
+ *   sigma_IDa  = ~c_IDp[SLPS_CIDBYTES] || ~c_IDa[SLPS_CIDBYTES] || z_a[0..L-1] || h_w[0..K-1]
  */
 
 #ifndef SLPS_PACKING_H
@@ -58,21 +58,21 @@ void slps_unpack_sk(uint8_t key[SEEDBYTES],
                    const uint8_t sk[SLPS_SKIDBYTES]);
 
 /*===============================================================
- * T_IDp: 代理凭证 (IDp, IDa, ~c_IDp, z_IDp)
+ * T_IDp: 代理凭证 (IDp, IDa, mw, ~c_IDp, z_IDp)
  *===============================================================*/
 #define slps_pack_tidp SLPS_NAMESPACE(slps_pack_tidp)
-void slps_pack_tidp(uint8_t t[SLPS_TIDPBYTES],
+int slps_pack_tidp(uint8_t *t, size_t capacity, size_t *tlen,
                    const uint8_t idp[SLPS_TIDP_IDBYTES],
                    const uint8_t ida[SLPS_TIDP_IDABYTES],
-                   const uint8_t cid[SLPS_CIDBYTES],
-                   const polyvecl* zidp);
+                   const uint8_t *mw, size_t mwlen,
+                   const uint8_t cid[SLPS_CIDBYTES], const polyvecl *zidp);
 
 #define slps_unpack_tidp SLPS_NAMESPACE(slps_unpack_tidp)
-void slps_unpack_tidp(uint8_t idp[SLPS_TIDP_IDBYTES],
+int slps_unpack_tidp(uint8_t idp[SLPS_TIDP_IDBYTES],
                      uint8_t ida[SLPS_TIDP_IDABYTES],
-                     uint8_t cid[SLPS_CIDBYTES],
-                     polyvecl* zidp,
-                     const uint8_t t[SLPS_TIDPBYTES]);
+                     const uint8_t **mw, size_t *mwlen,
+                     uint8_t cid[SLPS_CIDBYTES], polyvecl *zidp,
+                     const uint8_t *t, size_t tlen);
 
 /*===============================================================
  * sigma_IDa: 代理签名 (~c_IDp, ~c_IDa, z_a, h_w)
@@ -93,11 +93,11 @@ void slps_unpack_sigma(uint8_t cidp[SLPS_CIDBYTES],
 
 /*===============================================================
  * 用户签名 sigma_IDi 打包 (用于 User-Sign 输出)
- * 实际就是 (~c, z) 的拼接，~c[CTILDEBYTES] || z[L] (polyz_pack)
+ * 实际就是 (~c, z) 的拼接，~c[SLPS_CIDBYTES] || z[L] (polyz_pack)
  * 注意: User-Verify 不需要完整的 sigma 格式，只需要 pk 中的 t
  * 这里我们定义一个简化的 sigma 格式用于 User-Sign
  *===============================================================*/
-/** 用户签名 ~c[CTILDEBYTES] || z[0..L-1] (每个 polyz_pack) */
+/** 用户签名 ~c[SLPS_CIDBYTES] || z[0..L-1] (每个 polyz_pack) */
 #define SLPS_USERSIGBYTES (SLPS_CIDBYTES + L * POLYZ_PACKEDBYTES)
 
 #define slps_pack_user_sig SLPS_NAMESPACE(slps_pack_user_sig)

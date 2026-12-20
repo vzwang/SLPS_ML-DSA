@@ -1,0 +1,11 @@
+/build-v2/
+/build-vs/
+/.vs/
+/runs/
+*.user
+*.suo
+*.obj
+*.o
+*.pdb
+*.exe
+__pycache__/

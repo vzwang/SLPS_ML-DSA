@@ -7,7 +7,7 @@
  *   pk_ID      = t[0..K-1] 每个 SCLLS_POLYT_PACKEDBYTES (736) 字节
  *   sk_ID      = key[32] || tr[64] || s1[0..L-1] || s2[0..K-1]
  *                每个 s1/s2 系数范围 [-ETA, ETA], 打包为 POLYETA_PACKEDBYTES
- *   T_IDp      = IDp[32] || IDa[32] || ~c_IDp[32] || z_IDp[0..L-1]
+ *   T_IDp      = IDp[32] || IDa[32] || uint64_le(mwlen) || mw || ~c_IDp[32] || z_IDp[0..L-1]
  *                每个 z 系数范围 [-(GAMMA1-1), GAMMA1], 打包为 POLYZ_PACKEDBYTES
  *   sigma_IDa  = ~c_IDp[32] || ~c_IDa[32] || z_a[0..L-1] || h_w[0..K-1]
  *                z_a: 范围 [-2*GAMMA1, 2*GAMMA1], 打包为 SCLLS_POLYZ0_PACKEDBYTES
@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include "params.h"
 #include "slps_packing.h"
 #include "polyvec.h"
@@ -167,13 +168,13 @@ void slps_unpack_sk(uint8_t key[SEEDBYTES],
 }
 
 /*===============================================================
- * T_IDp: 代理凭证 (IDp, IDa, ~c_IDp, z_IDp)
+ * T_IDp: 代理凭证 (IDp, IDa, mw, ~c_IDp, z_IDp)
  *===============================================================*/
 
 /**
  * @brief 打包代理凭证 T_IDp
  *
- * 布局: IDp[SEEDBYTES] || IDa[SEEDBYTES] || ~c_IDp[CTILDEBYTES] || z_IDp[0..L-1]
+ * 布局: IDp[SEEDBYTES] || IDa[SEEDBYTES] || uint64_le(mwlen) || mw || cidp[SLPS_CIDBYTES] || z_IDp[0..L-1]
  *
  * @param t    输出 buffer (SLPS_TIDPBYTES 字节)
  * @param idp  输入授权者身份
@@ -181,70 +182,70 @@ void slps_unpack_sk(uint8_t key[SEEDBYTES],
  * @param cid  输入挑战哈希 ~c_IDp
  * @param zidp 输入 z_IDp 向量 (系数范围 [-(GAMMA1-1), GAMMA1])
  */
-void slps_pack_tidp(uint8_t t[SLPS_TIDPBYTES],
-                   const uint8_t idp[SLPS_TIDP_IDBYTES],
-                   const uint8_t ida[SLPS_TIDP_IDABYTES],
-                   const uint8_t cid[SLPS_CIDBYTES],
-                   const polyvecl* zidp)
+size_t slps_credential_bytes(size_t mwlen)
 {
-  unsigned int i;
-
-  /* IDp */
-  for (i = 0; i < SLPS_TIDP_IDBYTES; ++i)
-    t[i] = idp[i];
-  t += SLPS_TIDP_IDBYTES;
-
-  /* IDa */
-  for (i = 0; i < SLPS_TIDP_IDABYTES; ++i)
-    t[i] = ida[i];
-  t += SLPS_TIDP_IDABYTES;
-
-  /* ~c_IDp */
-  for (i = 0; i < SLPS_CIDBYTES; ++i)
-    t[i] = cid[i];
-  t += SLPS_CIDBYTES;
-
-  /* z_IDp: L 个多项式, 每个 polyz_pack */
-  for (i = 0; i < L; ++i)
-    polyz_pack(t + i * POLYZ_PACKEDBYTES, &zidp->vec[i]);
+  if (mwlen > SIZE_MAX - SLPS_TIDPBYTES)
+    return 0;
+  return SLPS_TIDPBYTES + mwlen;
 }
 
-/**
- * @brief 解包代理凭证 T_IDp
- *
- * @param idp  输出授权者身份
- * @param ida  输出代理者身份
- * @param cid  输出挑战哈希 ~c_IDp
- * @param zidp 输出 z_IDp 向量
- * @param t    输入 T_IDp buffer
- */
-void slps_unpack_tidp(uint8_t idp[SLPS_TIDP_IDBYTES],
-                     uint8_t ida[SLPS_TIDP_IDABYTES],
-                     uint8_t cid[SLPS_CIDBYTES],
-                     polyvecl* zidp,
-                     const uint8_t t[SLPS_TIDPBYTES])
+int slps_pack_tidp(uint8_t *t, size_t capacity, size_t *tlen,
+                   const uint8_t idp[SLPS_TIDP_IDBYTES],
+                   const uint8_t ida[SLPS_TIDP_IDABYTES],
+                   const uint8_t *mw, size_t mwlen,
+                   const uint8_t cid[SLPS_CIDBYTES], const polyvecl *zidp)
 {
+  size_t need = slps_credential_bytes(mwlen);
   unsigned int i;
-  const uint8_t* p = t;
+  uint64_t length = (uint64_t)mwlen;
+  if (tlen) *tlen = 0;
+  if (!t || !tlen || !idp || !ida || !cid || !zidp || !need ||
+      capacity < need || (mwlen && !mw))
+    return -1;
+  memcpy(t, idp, SLPS_TIDP_IDBYTES);
+  t += SLPS_TIDP_IDBYTES;
+  memcpy(t, ida, SLPS_TIDP_IDABYTES);
+  t += SLPS_TIDP_IDABYTES;
+  for (i = 0; i < SLPS_WARRANT_LENGTHBYTES; ++i)
+    t[i] = (uint8_t)(length >> (8 * i));
+  t += SLPS_WARRANT_LENGTHBYTES;
+  if (mwlen) memcpy(t, mw, mwlen);
+  t += mwlen;
+  memcpy(t, cid, SLPS_CIDBYTES);
+  t += SLPS_CIDBYTES;
+  for (i = 0; i < L; ++i)
+    polyz_pack(t + i * POLYZ_PACKEDBYTES, &zidp->vec[i]);
+  *tlen = need;
+  return 0;
+}
 
-  /* IDp */
-  for (i = 0; i < SLPS_TIDP_IDBYTES; ++i)
-    idp[i] = p[i];
-  p += SLPS_TIDP_IDBYTES;
-
-  /* IDa */
-  for (i = 0; i < SLPS_TIDP_IDABYTES; ++i)
-    ida[i] = p[i];
-  p += SLPS_TIDP_IDABYTES;
-
-  /* ~c_IDp */
-  for (i = 0; i < SLPS_CIDBYTES; ++i)
-    cid[i] = p[i];
+int slps_unpack_tidp(uint8_t idp[SLPS_TIDP_IDBYTES],
+                     uint8_t ida[SLPS_TIDP_IDABYTES],
+                     const uint8_t **mw, size_t *mwlen,
+                     uint8_t cid[SLPS_CIDBYTES], polyvecl *zidp,
+                     const uint8_t *t, size_t tlen)
+{
+  uint64_t length = 0;
+  unsigned int i;
+  const uint8_t *p;
+  if (!t || !idp || !ida || !mw || !mwlen || !cid || !zidp || tlen < SLPS_TIDPBYTES)
+    return -1;
+  p = t + SLPS_TIDP_IDBYTES + SLPS_TIDP_IDABYTES;
+  for (i = 0; i < SLPS_WARRANT_LENGTHBYTES; ++i)
+    length |= (uint64_t)p[i] << (8 * i);
+  if (length != (uint64_t)(tlen - SLPS_TIDPBYTES))
+    return -1;
+  memcpy(idp, t, SLPS_TIDP_IDBYTES);
+  memcpy(ida, t + SLPS_TIDP_IDBYTES, SLPS_TIDP_IDABYTES);
+  p += SLPS_WARRANT_LENGTHBYTES;
+  *mw = p;
+  *mwlen = (size_t)length;
+  p += *mwlen;
+  memcpy(cid, p, SLPS_CIDBYTES);
   p += SLPS_CIDBYTES;
-
-  /* z_IDp */
   for (i = 0; i < L; ++i)
     polyz_unpack(&zidp->vec[i], p + i * POLYZ_PACKEDBYTES);
+  return 0;
 }
 
 /*===============================================================
@@ -254,10 +255,10 @@ void slps_unpack_tidp(uint8_t idp[SLPS_TIDP_IDBYTES],
 /**
  * @brief 打包代理签名 sigma_IDa
  *
- * 布局: ~c_IDp[CTILDEBYTES] || ~c_IDa[CTILDEBYTES] || z_a[0..L-1] || h_w[0..K-1]
+ * 布局: ~c_IDp[SLPS_CIDBYTES] || ~c_IDa[SLPS_CIDBYTES] || z_a[0..L-1] || h_w[0..K-1]
  *
  * z_a 系数范围 [-2*GAMMA1, 2*GAMMA1], 使用 sclls_polyz0_pack 打包
- * h_w 系数范围 {-1,0,1,±(GAMMA2-ETA)}, 使用 sclls_polyhw_pack 打包
+ * h_w 保留原编码，另以 nibble 12 编码 m-1（m=(Q-1)/(2*GAMMA2)）
  *
  * @param sig   输出 buffer (SLPS_SIGBYTES 字节)
  * @param cidp  输入 ~c_IDp (挑战哈希)
@@ -289,8 +290,19 @@ void slps_pack_sigma(uint8_t sig[SLPS_SIGBYTES],
   sig += L * SCLLS_POLYZ0_PACKEDBYTES;
 
   /* h_w: K 个多项式, 每个 sclls_polyhw_pack */
-  for (i = 0; i < K; ++i)
+  for (i = 0; i < K; ++i) {
+    unsigned int j;
     sclls_polyhw_pack(sig + i * SCLLS_HWBYTES_PERPOLY, &hw->vec[i]);
+    /* HighBits(q-epsilon)=0: two such summands can produce h=m-1.
+     * Reserve nibble 12 for that value; the six ordinary two-input values
+     * keep their existing codes. This is encoding, not a verifier condition. */
+    for (j = 0; j < N; ++j)
+      if (hw->vec[i].coeffs[j] == (Q-1)/(2*GAMMA2) - 1) {
+        uint8_t *byte = sig + i * SCLLS_HWBYTES_PERPOLY + j / 2;
+        if (j & 1) *byte = (uint8_t)((*byte & 15) | (12 << 4));
+        else *byte = (uint8_t)((*byte & 240) | 12);
+      }
+  }
 }
 
 /**
@@ -327,8 +339,16 @@ void slps_unpack_sigma(uint8_t cidp[SLPS_CIDBYTES],
   p += L * SCLLS_POLYZ0_PACKEDBYTES;
 
   /* h_w */
-  for (i = 0; i < K; ++i)
+  for (i = 0; i < K; ++i) {
+    unsigned int j;
     sclls_polyhw_unpack(&hw->vec[i], p + i * SCLLS_HWBYTES_PERPOLY);
+    for (j = 0; j < N; ++j) {
+      uint8_t byte = p[i * SCLLS_HWBYTES_PERPOLY + j / 2];
+      unsigned int code = (j & 1) ? byte >> 4 : byte & 15;
+      if (code == 12)
+        hw->vec[i].coeffs[j] = (Q-1)/(2*GAMMA2) - 1;
+    }
+  }
 }
 
 /*===============================================================
@@ -338,7 +358,7 @@ void slps_unpack_sigma(uint8_t cidp[SLPS_CIDBYTES],
 /**
  * @brief 打包用户签名 sigma_IDi = (~c, z)
  *
- * 布局: ~c[CTILDEBYTES] || z[0..L-1] (polyz_pack)
+ * 布局: ~c[SLPS_CIDBYTES] || z[0..L-1] (polyz_pack)
  *
  * @param sig  输出 buffer (SLPS_USERSIGBYTES 字节)
  * @param cid  输入 ~c
